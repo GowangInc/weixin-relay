@@ -700,75 +700,77 @@ class TestCommands(Base):
                           lambda args, **k: calls.append(args) or type('D', (), {
                               'returncode': 0, 'stdout': b'{}', 'stderr': b''})()), \
              patch.object(relay, 'session_bridge',
-                          return_value=('p', {'sid': sid, 'instance': 'i'})):
+                          return_value=(Path('/ipc/pane.sock'), {'sid': sid, 'instance': 'i'})):
             reply = relay.command_reply(self.store, '/tab')
-        self.assertIn('Opened in a Tern tab on the relay host', reply[0][1])
+        self.assertIn('Opened in a Tern tab on Somnambulist', reply[0][1])
         tab = [c for c in calls if c[0] == 'tern'][0]
         self.assertIn('new', tab)
         self.assertIn('tab', tab)
         self.assertIn('--session-id', tab)  # opens-or-starts the live session
         self.assertIn(sid, tab)
 
-    def _serve_bridge(self, sid, prompt_reply):
-        """A real AF_UNIX bridge speaking the protocol; returns the socket path."""
-        import threading
-        ipc = relay.STATE / 'ipc'
-        ipc.mkdir(parents=True, exist_ok=True)
-        path = ipc / 'pane.sock'
-        server = socket.socket(socket.AF_UNIX)
-        server.bind(str(path))
-        server.listen(2)
-        stop = threading.Event()
-        def serve():
-            server.settimeout(0.5)
-            while not stop.is_set():
-                try:
-                    conn, _ = server.accept()
-                except (socket.timeout, OSError):
-                    continue
-                with conn:
-                    buf = b''
-                    while b'\n' not in buf:
-                        part = conn.recv(65536)
-                        if not part:
-                            break
-                        buf += part
-                    req = json.loads(buf.decode())
-                    if req.get('op') == 'info':
-                        conn.sendall(json.dumps({
-                            'protocol': 2, 'sid': sid, 'cwd': str(relay.TURN_CWD),
-                            'instance': 'inst-1', 'model': 'openai-codex/gpt-6.3-astra',
-                            'auth': True, 'idle': True, 'used': 0}).encode() + b'\n')
-                    else:
-                        conn.sendall(json.dumps(prompt_reply).encode() + b'\n')
-        thread = threading.Thread(target=serve, daemon=True)
-        thread.start()
-        self.addCleanup(stop.set)
-        self.addCleanup(server.close)
-        self.addCleanup(lambda: path.unlink(missing_ok=True))
-        return path
+    def _bridge_hit(self, sid):
+        return (Path('/ipc/pane.sock'),
+                {'sid': sid, 'instance': 'inst-1', 'model': 'openai-codex/gpt-6.3-astra',
+                 'cwd': str(relay.TURN_CWD), 'auth': True})
 
     def test_pane_turn_routes_through_bridge(self):
-        sid = str(uuid.uuid4())
+        sid = '11111111-1111-4111-8111-111111111111'
         self.store.set('session', sid)
         self.store.set('session_started', '1')
         self.store.set('last_turn', str(time.time()))
-        self._serve_bridge(sid, {'status': 'done', 'text': 'pane reply'})
         self.store.ingest('c2', [self.event(text='hello pane')])
-        with patch.object(relay.subprocess, 'run',
+        exchanges = []
+        def exchange(path, req, timeout):
+            exchanges.append(req)
+            return 'done', 'pane reply'
+        with patch.object(relay, 'session_bridge', return_value=self._bridge_hit(sid)), \
+             patch.object(relay, '_pane_exchange', side_effect=exchange), \
+             patch.object(relay.subprocess, 'run',
                           side_effect=AssertionError('headless must not run')):
             relay.handle(self.store, self.store.next_pending())
         self.assertEqual(relay.CLIENT.sent[0][2], 'pane reply')
+        self.assertEqual(exchanges[0]['sid'], sid)
+        self.assertTrue(exchanges[0]['text'].startswith('WeChat owner:\n'))
 
     def test_pane_refusal_falls_back_headless(self):
-        sid = str(uuid.uuid4())
+        sid = '11111111-1111-4111-8111-111111111111'
         self.store.set('session', sid)
         self.store.set('session_started', '1')
         self.store.set('last_turn', str(time.time()))
-        self._serve_bridge(sid, {'status': 'refused'})
-        with patch.object(relay.subprocess, 'run', self.turn('headless reply')):
+        with patch.object(relay, 'session_bridge', return_value=self._bridge_hit(sid)), \
+             patch.object(relay, '_pane_exchange', return_value=('refused', None)), \
+             patch.object(relay.subprocess, 'run', self.turn('headless reply')):
             reply = relay.turn(self.store, 'hello pane')
-        self.assertEqual(reply, 'headless reply')
+        self.assertEqual(reply, 'headless reply')  # refusal = nothing submitted
+
+    def test_pane_unknown_status_is_terminal_no_headless(self):
+        sid = '11111111-1111-4111-8111-111111111111'
+        self.store.set('session', sid)
+        self.store.set('session_started', '1')
+        self.store.set('last_turn', str(time.time()))
+        self.store.ingest('c2', [self.event(text='hello pane')])
+        with patch.object(relay, 'session_bridge', return_value=self._bridge_hit(sid)), \
+             patch.object(relay, '_pane_exchange', return_value=('unknown', None)), \
+             patch.object(relay.subprocess, 'run',
+                          side_effect=AssertionError('headless must not re-run')):
+            relay.handle(self.store, self.store.next_pending())
+        sent = relay.CLIENT.sent[0][2]
+        self.assertIn('outcome is unknown', sent)
+        self.assertIn('Check the tab', sent)
+
+    def test_pane_socket_drop_is_terminal_no_headless(self):
+        sid = '11111111-1111-4111-8111-111111111111'
+        self.store.set('session', sid)
+        self.store.set('session_started', '1')
+        self.store.set('last_turn', str(time.time()))
+        self.store.ingest('c2', [self.event(text='hello pane')])
+        with patch.object(relay, 'session_bridge', return_value=self._bridge_hit(sid)), \
+             patch.object(relay, '_pane_exchange', return_value=('unknown', None)), \
+             patch.object(relay.subprocess, 'run',
+                          side_effect=AssertionError('headless must not re-run')):
+            relay.handle(self.store, self.store.next_pending())
+        self.assertIn('outcome is unknown', relay.CLIENT.sent[0][2])
 
     def test_tab_reports_once_bridge_is_up(self):
         sid = str(uuid.uuid4())
@@ -780,7 +782,7 @@ class TestCommands(Base):
                               'returncode': 0, 'stdout': b'{}', 'stderr': b''})()), \
              patch.object(relay, 'session_bridge', side_effect=[None, ('p', {'sid': sid})]):
             reply = relay.command_reply(self.store, '/tab')
-        self.assertIn('Opened in a Tern tab on the relay host', reply[0][1])
+        self.assertIn('Opened in a Tern tab on Somnambulist', reply[0][1])
         tern = [c for c in calls if c[0] == 'tern'][0]
         self.assertIn('--mode', tern)
         self.assertIn('rpc', tern)

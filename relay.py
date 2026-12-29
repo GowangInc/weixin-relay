@@ -40,7 +40,7 @@ CLASSIFY_GAP = 3600         # conversations idle longer than this get a topic ch
 TURN_FAILED = 'That request failed. Resend if you still want it.'
 TURN_EMPTY = 'The assistant returned nothing. Resend if you still want it.'
 # Only the filesystem MCP joins relay turns (fixed 2026-12-30: mcp.json
-# filesystem had the macOS bunx path from another host; now npx + Linux paths).
+# filesystem had the macOS bunx path from Arboghast; now npx + Linux paths).
 # hostinger stays broken (401) and github needs auth, so neither joins.
 MCP_FLAGS = ['--only-mcp', 'filesystem']
 NO_MCP = ['--only-mcp', 'none']
@@ -239,12 +239,15 @@ def turn(store, text):
         sid = str(uuid.uuid4())
         store.set('session', sid)
         store.set('session_started', '')
-    pane = pane_turn(store, text)
-    if pane is not None:
+    outcome, pane_text = pane_turn(store, text)
+    if outcome == 'unknown':
+        return ('That request reached the live tab, but its outcome is unknown '
+                'there. Check the tab before resending it.')
+    if outcome == 'done':
         store.set('session_started', '1')
         store.set('last_turn', str(time.time()))
         store.set('last_text', text[:400])
-        return pane
+        return pane_text
     if store.get('session_started'):
         # A Tern pane on a pushed host may hold the session (a bridge pane here
         # owns it legitimately and already returned above): never clobber it.
@@ -406,26 +409,52 @@ def session_bridge(sid):
     return hits[0] if hits else None
 
 
+def _pane_exchange(path, req, timeout):
+    """One bridge request over the pane socket. Outcomes mirror pane_turn:
+    'no-bridge' covers every failure BEFORE the pane accepts the prompt
+    (connect/send); after a successful submit, anything other than a clean
+    'done'/'refused' reply is 'unknown' — the pane may already have acted."""
+    sock = socket.socket(socket.AF_UNIX)
+    try:
+        sock.settimeout(timeout)
+        sock.connect(str(path))
+        sock.sendall(json.dumps(req, ensure_ascii=False).encode() + b'\n')
+    except OSError as error:
+        log(f'pane unreachable before submit: {error}')
+        return 'no-bridge', None
+    try:
+        with sock.makefile('rb') as stream:
+            reply = json.loads(stream.readline(2_000_000))
+    except (OSError, ValueError) as error:
+        log(f'pane outcome unknown after submit: {error}')
+        return 'unknown', None
+    finally:
+        sock.close()
+    if isinstance(reply, dict) and reply.get('status') == 'done' \
+            and isinstance(reply.get('text'), str) and reply['text'].strip():
+        return 'done', reply['text'].strip()
+    if isinstance(reply, dict) and reply.get('status') == 'refused':
+        return 'refused', None
+    log(f"pane outcome unknown: status {reply.get('status') if isinstance(reply, dict) else 'malformed'}")
+    return 'unknown', None
+
+
 def pane_turn(store, text):
-    """Run the turn inside the live Tern pane bridge; None = no pane/refused,
-    and the caller falls back to the headless turn."""
+    """Run the turn inside the live Tern pane bridge. Outcomes:
+    'no-bridge'  nothing was submitted — headless fallback is safe;
+    'refused'    the pane declined before accepting — fallback is safe;
+    'unknown'    the pane ACCEPTED the prompt but the outcome is unknowable
+                 (timeout, dropped socket, bad reply) — terminal, never a
+                 headless re-run: the pane may have already acted in yolo;
+    ('done', text) the turn completed visibly in the pane."""
     hit = session_bridge(store.get('session') or '')
     if not hit:
-        return None
+        return 'no-bridge', None
     path, info = hit
     req = {'op': 'prompt', 'sid': info['sid'], 'instance': info['instance'],
            'model': info['model'], 'cwd': info['cwd'],
            'text': 'WeChat owner:\n' + text}
-    try:
-        reply = ipc_call(path, req, TURN_TIMEOUT + 60)
-    except (OSError, ValueError) as error:
-        log(f'pane turn failed: {error}')
-        return None
-    if reply.get('status') != 'done' or not isinstance(reply.get('text'), str) \
-            or not reply['text'].strip():
-        log(f"pane turn status: {reply.get('status')}")
-        return None
-    return reply['text'].strip()
+    return _pane_exchange(path, req, TURN_TIMEOUT + 60)
 
 
 def open_tab(store):
@@ -444,16 +473,16 @@ def open_tab(store):
                              capture_output=True, timeout=30)
         if out.returncode:
             log(f'tab failed: {out.stderr.decode(errors="ignore")[-200:]}')
-            return [('text', "Couldn't open a Tern tab on the relay host — is a Tern "
+            return [('text', "Couldn't open a Tern tab on Somnambulist — is a Tern "
                              'window running there?', None, None)]
     except (OSError, subprocess.SubprocessError) as error:
         log(f'tab failed: {error}')
-        return [('text', "Couldn't open a Tern tab on the relay host.", None, None)]
+        return [('text', "Couldn't open a Tern tab on Somnambulist.", None, None)]
     end = time.monotonic() + 22
     while time.monotonic() < end:
         if session_bridge(sid):
             store.set('pushed', '')
-            return [('text', f'Opened in a Tern tab on the relay host (session {sid[:8]}…). '
+            return [('text', f'Opened in a Tern tab on Somnambulist (session {sid[:8]}…). '
                              f'My replies now render live in that tab — keep typing here '
                              f'as usual.', None, None)]
         time.sleep(0.5)
