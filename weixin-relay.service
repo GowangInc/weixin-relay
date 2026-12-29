@@ -1,0 +1,21 @@
+[Unit]
+Description=Personal WeChat relay (mini): poll, work, deliver in one process
+After=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+UMask=0077
+Environment=PATH=%h/.local/share/tern/omp/bin:%h/.local/share/tern/build:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=RELAY_STATE=%h/.local/state/weixin-relay
+Environment=HTTP_PROXY=http://127.0.0.1:7892 HTTPS_PROXY=http://127.0.0.1:7892 ALL_PROXY=http://127.0.0.1:7892 http_proxy=http://127.0.0.1:7892 https_proxy=http://127.0.0.1:7892 all_proxy=http://127.0.0.1:7892 NO_PROXY=localhost,127.0.0.1,::1 no_proxy=localhost,127.0.0.1,::1
+ExecStart=/usr/bin/python3 -B %h/.local/lib/weixin-relay/relay.py
+Restart=on-failure
+RestartSec=10
+KillMode=mixed
+TimeoutStopSec=600
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,9 @@
+# Personal WeChat assistant: Astra turn brain, no relay-side model fallback.
+retry:
+  enabled: false
+  modelFallback: false
+  usageAwareFallback: false
+collab:
+  autoStart: off
+mcp:
+  enableProjectConfig: false
